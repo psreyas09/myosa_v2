@@ -50,6 +50,7 @@ bool IMUController::begin() {
         _initialized = _ag.ping();
     }
     if (_initialized) {
+        bool cfgOk = false;
         I2CGuard guard(40);
         if (guard.locked()) {
             uint8_t mpuAddr = 0x69;
@@ -61,24 +62,35 @@ bool IMUController::begin() {
             Wire.beginTransmission(mpuAddr);
             Wire.write(0x1B);
             Wire.write(0x00);
-            Wire.endTransmission();
+            uint8_t gErr = Wire.endTransmission();
 
             Wire.beginTransmission(mpuAddr);
             Wire.write(0x1C);
             Wire.write(0x00);
-            Wire.endTransmission();
+            uint8_t aErr = Wire.endTransmission();
 
             // Verify register readback
-            Wire.beginTransmission(mpuAddr);
-            Wire.write(0x1B);
-            if (Wire.endTransmission(false) == 0 && Wire.requestFrom((uint8_t)mpuAddr, (size_t)2) == 2) {
-                uint8_t gCfg = Wire.read();
-                uint8_t aCfg = Wire.read();
-                if ((gCfg & 0x18) != 0 || (aCfg & 0x18) != 0) {
-                    Serial.println("[IMU] Warning: MPU6050 range verification mismatch!");
+            if (gErr == 0 && aErr == 0) {
+                Wire.beginTransmission(mpuAddr);
+                Wire.write(0x1B);
+                if (Wire.endTransmission(false) == 0 && Wire.requestFrom((uint8_t)mpuAddr, (size_t)2) == 2) {
+                    uint8_t gCfg = Wire.read();
+                    uint8_t aCfg = Wire.read();
+                    if ((gCfg & 0x18) == 0 && (aCfg & 0x18) == 0) {
+                        cfgOk = true;
+                    } else {
+                        Serial.println("[IMU] Error: MPU6050 range verification mismatch!");
+                    }
+                } else {
+                    Serial.println("[IMU] Error: MPU6050 range readback failed!");
                 }
+            } else {
+                Serial.println("[IMU] Error: MPU6050 range config write failed!");
             }
+        } else {
+            Serial.println("[IMU] Error: I2C lock timeout during MPU6050 config!");
         }
+        _initialized = cfgOk;
     }
     _fft.reset();
     return _initialized;

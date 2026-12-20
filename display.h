@@ -34,6 +34,7 @@ private:
     void renderPageStructuralResonance(const SystemState &state);
     void renderHazardOverlay(const SystemState &state);
     void drawProgressBar(int16_t x, int16_t y, int16_t w, int16_t h, float value, float minVal, float maxVal);
+    void flushPaged();
 };
 
 #endif // DISPLAY_H

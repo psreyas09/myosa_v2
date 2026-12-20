@@ -268,9 +268,15 @@ bool AlertController::update(SystemState &state) {
         }
     }
 
-    I2CGuard guard(25);
-    if (!guard.locked()) return false;
-    _actuatorPresent = _actuator.ping();
+    static uint32_t lastActPingMs = 0;
+    uint32_t nowMs = millis();
+    if (nowMs - lastActPingMs >= 500) {
+        I2CGuard guard(20);
+        if (guard.locked()) {
+            _actuatorPresent = _actuator.ping();
+            lastActPingMs = nowMs;
+        }
+    }
     state.sensorStatus.actuatorOk = _actuatorPresent;
 
     // Check severe tilt / deflection warning (>15 deg total deflection or >45 deg tilt)

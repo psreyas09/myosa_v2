@@ -51,7 +51,7 @@ bool BarometerController::writeControlReg(uint8_t val) {
 bool BarometerController::readBytes(uint8_t reg, uint8_t *buf, size_t len) {
     Wire.beginTransmission(BMP180_ADDR);
     Wire.write(reg);
-    if (Wire.endTransmission(false) != 0) {
+    if (Wire.endTransmission(true) != 0) {
         return false;
     }
     if (Wire.requestFrom((uint8_t)BMP180_ADDR, len) != len) {
@@ -194,9 +194,9 @@ bool BarometerController::update(SystemState &state) {
             state.wind.highWindWarning = false;
             return false;
         }
-        _convStartMs = now;
+        _convStartMs = millis(); // Timestamp AFTER the I2C write finishes, not before I2CGuard wait
         _convState = BARO_WAIT_TEMP;
-        return false; // Release I2CGuard during 5 ms temperature conversion
+        return false; // Release I2CGuard during temperature conversion
     }
 
     if (_convState == BARO_WAIT_TEMP) {
@@ -205,6 +205,24 @@ bool BarometerController::update(SystemState &state) {
         }
         I2CGuard guard(10);
         if (!guard.locked()) {
+            return false;
+        }
+        // Verify BMP180 SCO bit (bit 5 of 0xF4) has cleared before reading UT
+        uint8_t ctrl = 0;
+        if (!readBytes(BMP180_REG_CTRL, &ctrl, 1)) {
+            _convState = BARO_IDLE;
+            state.sensorStatus.baroOk = false;
+            state.rapidAltWarning = false;
+            state.wind.highWindWarning = false;
+            return false;
+        }
+        if (ctrl & 0x20) {
+            if ((millis() - _convStartMs) > 50) {
+                _convState = BARO_IDLE;
+                state.sensorStatus.baroOk = false;
+                state.rapidAltWarning = false;
+                state.wind.highWindWarning = false;
+            }
             return false;
         }
         uint8_t tbuf[2];
@@ -216,9 +234,9 @@ bool BarometerController::update(SystemState &state) {
             return false;
         }
         _rawUT = (int32_t)(((uint16_t)tbuf[0] << 8) | tbuf[1]);
-        _convStartMs = now;
+        _convStartMs = millis(); // Timestamp AFTER the I2C write finishes
         _convState = BARO_WAIT_PRESS;
-        return false; // Release I2CGuard during 26 ms OSS3 pressure conversion
+        return false; // Release I2CGuard during OSS3 pressure conversion
     }
 
     // BARO_WAIT_PRESS
@@ -228,6 +246,24 @@ bool BarometerController::update(SystemState &state) {
     {
         I2CGuard guard(10);
         if (!guard.locked()) {
+            return false;
+        }
+        // Verify BMP180 SCO bit (bit 5 of 0xF4) has cleared before reading UP
+        uint8_t ctrl = 0;
+        if (!readBytes(BMP180_REG_CTRL, &ctrl, 1)) {
+            _convState = BARO_IDLE;
+            state.sensorStatus.baroOk = false;
+            state.rapidAltWarning = false;
+            state.wind.highWindWarning = false;
+            return false;
+        }
+        if (ctrl & 0x20) {
+            if ((millis() - _convStartMs) > 80) {
+                _convState = BARO_IDLE;
+                state.sensorStatus.baroOk = false;
+                state.rapidAltWarning = false;
+                state.wind.highWindWarning = false;
+            }
             return false;
         }
         uint8_t pbuf[3];

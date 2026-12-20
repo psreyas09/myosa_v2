@@ -27,6 +27,7 @@ bool DisplayController::begin() {
         I2CGuard guard(50);
         if (guard.locked()) {
             _oled.display();
+            Wire.setClock(400000); // Adafruit_SSD1306 resets clock to clkAfter (100 kHz)
         }
     }
     }
@@ -55,6 +56,7 @@ void DisplayController::showStartupScreen() {
         I2CGuard guard(50);
         if (guard.locked()) {
             _oled.display();
+            Wire.setClock(400000);
         }
     }
         delay(50);
@@ -90,6 +92,7 @@ void DisplayController::showSensorErrorScreen(const SensorStatus &status) {
         I2CGuard guard(50);
         if (guard.locked()) {
             _oled.display();
+            Wire.setClock(400000);
         }
     }
     delay(1000);
@@ -343,6 +346,36 @@ void DisplayController::renderHazardOverlay(const SystemState &state) {
     _oled.setTextColor(WHITE, BLACK);
 }
 
+void DisplayController::flushPaged() {
+    const uint8_t *buf = _oled.getBuffer();
+    if (!buf) return;
+
+    // Flush 8 SSD1306 pages (128 bytes each) with short per-page I2CGuard locks (~3.2 ms @ 400 kHz)
+    // so the 100 Hz IMU task never hits its 25 ms I2CGuard timeout.
+    for (uint8_t page = 0; page < 8; page++) {
+        {
+            I2CGuard guard(20);
+            if (!guard.locked()) continue;
+            Wire.setClock(400000);
+            Wire.beginTransmission(OLED_I2C_ADDRESS);
+            Wire.write(0x00); // Command mode
+            Wire.write((uint8_t)(0xB0 | page));
+            Wire.write(0x00); // Low column 0
+            Wire.write(0x10); // High column 0
+            Wire.endTransmission();
+
+            const uint8_t *pagePtr = buf + ((uint16_t)page * SCREEN_WIDTH);
+            for (uint8_t off = 0; off < SCREEN_WIDTH; off += 16) {
+                Wire.beginTransmission(OLED_I2C_ADDRESS);
+                Wire.write(0x40); // Data mode
+                Wire.write(pagePtr + off, 16);
+                Wire.endTransmission();
+            }
+        }
+        yield();
+    }
+}
+
 bool DisplayController::update(SystemState &state) {
     // Auto-advance screen view in monitoring mode (every 4.0 seconds) if enabled
     if (state.mode == MODE_MONITORING && state.autoCyclePages && _autoPageTimer.isReady()) {
@@ -390,11 +423,6 @@ bool DisplayController::update(SystemState &state) {
         }
     }
 
-    {
-        I2CGuard guard(50);
-        if (guard.locked()) {
-            _oled.display();
-        }
-    }
+    flushPaged();
     return true;
 }
