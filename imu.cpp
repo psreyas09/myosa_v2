@@ -458,7 +458,8 @@ bool IMUController::update(SystemState &state) {
         _fft.computeFine(fineFreq, fineMag, fineEnergy, state.structure.baselineFreqHz, trackBandHz, true);
 
         // Rejects < 2.0 Hz (above ~0.32 Hz gravity EMA cutoff; targets scaled rigs / >= 2 Hz modes, not 0.1-0.2 Hz full-scale cranes)
-        if (fineFreq >= 2.0f && fineMag >= 0.02f && state.structure.baselineFreqHz > 1.0f) {
+        bool fineValid = (fineFreq >= 2.0f && fineMag >= 0.02f && state.structure.baselineFreqHz > 1.0f);
+        if (fineValid) {
             state.structure.finePeakFreqHz = fineFreq;
             state.structure.freqDriftPct = ((fineFreq - state.structure.baselineFreqHz) / state.structure.baselineFreqHz) * 100.0f;
 
@@ -476,6 +477,10 @@ bool IMUController::update(SystemState &state) {
             state.structure.driftWarning = true;
         } else if (state.structure.driftCycles == 0) {
             state.structure.driftWarning = false;
+            if (!fineValid) {
+                state.structure.finePeakFreqHz = 0.0f;
+                state.structure.freqDriftPct = 0.0f;
+            }
         }
     }
 
