@@ -10,31 +10,140 @@
  */
 
 #include "barometer.h"
+#include <Wire.h>
 #include <math.h>
 
-#define AIR_DENSITY_RHO 1.225f // Standard dry air density at sea level (kg/m^3)
+#define AIR_DENSITY_RHO   1.225f // Standard dry air density at sea level (kg/m^3)
+#define BMP180_ADDR       0x77
+#define BMP180_REG_ID     0xD0
+#define BMP180_REG_CALIB  0xAA
+#define BMP180_REG_CTRL   0xF4
+#define BMP180_REG_DATA   0xF6
+#define BMP180_CMD_TEMP   0x2E
+#define BMP180_OSS        3      // ULTRA_HIGH_RESOLUTION (~2-3 Pa RMS noise, 26 ms non-blocking wait)
+#define BMP180_CMD_PRESS  (uint8_t)(0x34 | (BMP180_OSS << 6))
+#define BMP180_TEMP_WAIT_MS  5
+#define BMP180_PRESS_WAIT_MS 26
 
 BarometerController::BarometerController()
     : _timer(150),
       _initialized(false),
+      _calibValid(false),
       _lastReadTime(0),
       _baselinePressurePa(0.0f),
       _baselineInitialized(false),
-      _galeCount(0) {
+      _galeCount(0),
+      _convState(BARO_IDLE),
+      _convStartMs(0),
+      _rawUT(0),
+      _ac1(0), _ac2(0), _ac3(0),
+      _ac4(0), _ac5(0), _ac6(0),
+      _b1(0), _b2(0), _mb(0), _mc(0), _md(0) {
+}
+
+bool BarometerController::writeControlReg(uint8_t val) {
+    Wire.beginTransmission(BMP180_ADDR);
+    Wire.write(BMP180_REG_CTRL);
+    Wire.write(val);
+    return (Wire.endTransmission(true) == 0);
+}
+
+bool BarometerController::readBytes(uint8_t reg, uint8_t *buf, size_t len) {
+    Wire.beginTransmission(BMP180_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) {
+        return false;
+    }
+    if (Wire.requestFrom((uint8_t)BMP180_ADDR, len) != len) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        buf[i] = Wire.read();
+    }
+    return true;
+}
+
+bool BarometerController::readCalibration() {
+    uint8_t chipId = 0;
+    if (!readBytes(BMP180_REG_ID, &chipId, 1) || chipId != 0x55) {
+        return false;
+    }
+    uint8_t raw[22];
+    if (!readBytes(BMP180_REG_CALIB, raw, sizeof(raw))) {
+        return false;
+    }
+    auto rd16 = [&](size_t idx) -> int16_t {
+        return (int16_t)(((uint16_t)raw[idx] << 8) | raw[idx + 1]);
+    };
+    _ac1 = rd16(0);
+    _ac2 = rd16(2);
+    _ac3 = rd16(4);
+    _ac4 = (uint16_t)rd16(6);
+    _ac5 = (uint16_t)rd16(8);
+    _ac6 = (uint16_t)rd16(10);
+    _b1  = rd16(12);
+    _b2  = rd16(14);
+    _mb  = rd16(16);
+    _mc  = rd16(18);
+    _md  = rd16(20);
+
+    // Sanity check against stuck 0x0000 / 0xFFFF reads
+    return (_ac1 != 0 && _ac1 != -1 && _ac4 != 0 && _ac4 != 0xFFFF &&
+            _ac5 != 0 && _ac5 != 0xFFFF && _ac6 != 0 && _ac6 != 0xFFFF);
+}
+
+bool BarometerController::compensate(int32_t ut, int32_t up, float &tempC, float &hpa) const {
+    if (!_calibValid || ut <= 0 || up <= 0) {
+        return false;
+    }
+    // Bosch BMP180 Datasheet Section 3.5 integer compensation
+    int32_t x1 = ((ut - (int32_t)_ac6) * (int32_t)_ac5) >> 15;
+    int32_t denom = x1 + (int32_t)_md;
+    if (denom == 0) {
+        return false;
+    }
+    int32_t x2 = ((int32_t)_mc << 11) / denom;
+    int32_t b5 = x1 + x2;
+    tempC = (float)((b5 + 8) >> 4) / 10.0f;
+
+    int32_t b6 = b5 - 4000;
+    x1 = ((int32_t)_b2 * ((b6 * b6) >> 12)) >> 11;
+    x2 = ((int32_t)_ac2 * b6) >> 11;
+    int32_t x3 = x1 + x2;
+    int32_t b3 = ((((int32_t)_ac1 * 4 + x3) << BMP180_OSS) + 2) / 4;
+
+    x1 = ((int32_t)_ac3 * b6) >> 13;
+    x2 = ((int32_t)_b1 * ((b6 * b6) >> 12)) >> 16;
+    x3 = ((x1 + x2) + 2) >> 2;
+    uint32_t b4 = ((uint32_t)_ac4 * (uint32_t)(x3 + 32768)) >> 15;
+    if (b4 == 0) {
+        return false;
+    }
+    uint32_t b7 = ((uint32_t)up - (uint32_t)b3) * (uint32_t)(50000UL >> BMP180_OSS);
+
+    int32_t p = (b7 < 0x80000000UL) ? (int32_t)((b7 * 2) / b4) : (int32_t)((b7 / b4) * 2);
+    x1 = (p >> 8) * (p >> 8);
+    x1 = (x1 * 3038) >> 16;
+    x2 = (-7357 * p) >> 16;
+    p = p + ((x1 + x2 + 3791) >> 4);
+    hpa = (float)p / 100.0f;
+    return true;
 }
 
 bool BarometerController::begin() {
-    _initialized = _baro.begin();
-    if (!_initialized) {
-        _initialized = _baro.ping();
+    I2CGuard guard(40);
+    if (guard.locked()) {
+        _calibValid = readCalibration();
+    } else {
+        _calibValid = false;
     }
-    if (_initialized) {
-        // Cut BMP180 RMS noise from ~6 Pa (OSS0) to ~4 Pa (OSS2)
-        _baro.setAccuracyMode(HIGH_RESOLUTION);
-    }
+    _initialized = _calibValid;
     _baselinePressurePa = 0.0f;
     _baselineInitialized = false;
     _galeCount = 0;
+    _convState = BARO_IDLE;
+    _convStartMs = 0;
+    _rawUT = 0;
     return _initialized;
 }
 
@@ -52,22 +161,31 @@ void BarometerController::resetWindAlert(SystemState &state) {
 }
 
 bool BarometerController::update(SystemState &state) {
-    if (!_timer.isReady()) {
-        return false;
-    }
+    uint32_t now = millis();
+    int32_t rawUP = 0;
 
-    float hpa = 1013.25f;
-    float tempC = 25.0f;
-    float altMeters = 0.0f;
-
-    {
-        I2CGuard guard(40);
+    if (_convState == BARO_IDLE) {
+        if (!_timer.isReady()) {
+            return false;
+        }
+        I2CGuard guard(10);
         if (!guard.locked()) {
             return false;
         }
-
-        bool connected = _baro.ping();
-        if (!connected) {
+        if (!_calibValid) {
+            _calibValid = readCalibration();
+            _initialized = _calibValid;
+            if (!_calibValid) {
+                state.sensorStatus.baroOk = false;
+                state.rapidAltWarning = false;
+                state.wind.windSpeedMs = 0.0f;
+                state.wind.windSpeedKmh = 0.0f;
+                state.wind.dynamicPressurePa = 0.0f;
+                state.wind.highWindWarning = false;
+                return false;
+            }
+        }
+        if (!writeControlReg(BMP180_CMD_TEMP)) {
             state.sensorStatus.baroOk = false;
             state.rapidAltWarning = false;
             state.wind.windSpeedMs = 0.0f;
@@ -76,27 +194,64 @@ bool BarometerController::update(SystemState &state) {
             state.wind.highWindWarning = false;
             return false;
         }
-
-        // Read barometric pressure in hPa (mbar) and calculate actual Pascals (1 hPa = 100 Pa)
-        hpa = _baro.getPressureBar(false);
-        if (!isfinite(hpa) || hpa <= 300.0f || hpa >= 1200.0f) {
-            // Fallback if getPressureBar reading is invalid
-            float rawPa = (float)_baro.getPressure();
-            if (isfinite(rawPa) && rawPa > 30000.0f && rawPa < 120000.0f) {
-                hpa = rawPa / 100.0f;
-            } else {
-                // Mark sensor unhealthy & clear stale warnings rather than leaving baroOk=true
-                state.sensorStatus.baroOk = false;
-                state.rapidAltWarning = false;
-                state.wind.highWindWarning = false;
-                return false;
-            }
-        }
-
-        // Read ambient temperature in °C
-        tempC = _baro.getTempC(false);
-        state.sensorStatus.baroOk = true;
+        _convStartMs = now;
+        _convState = BARO_WAIT_TEMP;
+        return false; // Release I2CGuard during 5 ms temperature conversion
     }
+
+    if (_convState == BARO_WAIT_TEMP) {
+        if ((now - _convStartMs) < BMP180_TEMP_WAIT_MS) {
+            return false;
+        }
+        I2CGuard guard(10);
+        if (!guard.locked()) {
+            return false;
+        }
+        uint8_t tbuf[2];
+        if (!readBytes(BMP180_REG_DATA, tbuf, 2) || !writeControlReg(BMP180_CMD_PRESS)) {
+            _convState = BARO_IDLE;
+            state.sensorStatus.baroOk = false;
+            state.rapidAltWarning = false;
+            state.wind.highWindWarning = false;
+            return false;
+        }
+        _rawUT = (int32_t)(((uint16_t)tbuf[0] << 8) | tbuf[1]);
+        _convStartMs = now;
+        _convState = BARO_WAIT_PRESS;
+        return false; // Release I2CGuard during 26 ms OSS3 pressure conversion
+    }
+
+    // BARO_WAIT_PRESS
+    if ((now - _convStartMs) < BMP180_PRESS_WAIT_MS) {
+        return false;
+    }
+    {
+        I2CGuard guard(10);
+        if (!guard.locked()) {
+            return false;
+        }
+        uint8_t pbuf[3];
+        if (!readBytes(BMP180_REG_DATA, pbuf, 3)) {
+            _convState = BARO_IDLE;
+            state.sensorStatus.baroOk = false;
+            state.rapidAltWarning = false;
+            state.wind.highWindWarning = false;
+            return false;
+        }
+        rawUP = (int32_t)((((uint32_t)pbuf[0] << 16) | ((uint32_t)pbuf[1] << 8) | pbuf[2]) >> (8 - BMP180_OSS));
+    }
+    _convState = BARO_IDLE;
+
+    float hpa = 0.0f;
+    float tempC = 0.0f;
+    float altMeters = 0.0f;
+    if (!compensate(_rawUT, rawUP, tempC, hpa) || !isfinite(hpa) || hpa <= 300.0f || hpa >= 1200.0f) {
+        state.sensorStatus.baroOk = false;
+        state.rapidAltWarning = false;
+        state.wind.highWindWarning = false;
+        return false;
+    }
+    state.sensorStatus.baroOk = true;
 
     // Compute pressure altitude directly from hPa (avoids a redundant blocking BMP180 conversion);
     // absolute value shifts with weather, while altitudeRate cancels static offset
@@ -177,7 +332,6 @@ bool BarometerController::update(SystemState &state) {
     }
 
     // Step 2: Rate of elevation change
-    uint32_t now = millis();
     if (_lastReadTime > 0) {
         float dt = (now - _lastReadTime) / 1000.0f;
         if (dt > 0.05f) {

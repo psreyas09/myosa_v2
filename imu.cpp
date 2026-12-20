@@ -101,9 +101,14 @@ bool IMUController::update(SystemState &state) {
     float ax = 0.0f, ay = 0.0f, az = 1.0f;
     float gx = 0.0f, gy = 0.0f, gz = 0.0f;
 
+    static uint32_t imuDrops = 0;
+    static float imuMaxDtMs = 0.0f;
+    static uint32_t lastTimingLogMs = 0;
+
     {
         I2CGuard guard(25);
         if (!guard.locked()) {
+            imuDrops++;
             return false;
         }
 
@@ -179,6 +184,22 @@ bool IMUController::update(SystemState &state) {
     if (dt < 0.002f) dt = 0.002f;
     if (dt > 0.05f)  dt = 0.05f;
     _lastSampleUs = nowUs;
+
+    float dtMs = dt * 1000.0f;
+    if (dtMs > imuMaxDtMs) imuMaxDtMs = dtMs;
+    uint32_t timingNowMs = millis();
+    if (timingNowMs - lastTimingLogMs >= 10000) {
+        if (imuDrops > 0 || imuMaxDtMs > 18.0f) {
+            Serial.print("[IMU TIMING] Drops: ");
+            Serial.print(imuDrops);
+            Serial.print(" | Max dt: ");
+            Serial.print(imuMaxDtMs, 1);
+            Serial.println(" ms");
+        }
+        imuDrops = 0;
+        imuMaxDtMs = 0.0f;
+        lastTimingLogMs = timingNowMs;
+    }
 
     float accelMag = sqrtf(ax * ax + ay * ay + az * az);
 
